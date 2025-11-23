@@ -64,6 +64,7 @@ create_server(
   typename Server<ActionT>::GoalCallback handle_goal,
   typename Server<ActionT>::CancelCallback handle_cancel,
   typename Server<ActionT>::AcceptedCallback handle_accepted,
+  typename Server<ActionT>::RejectedCallback handle_rejected = nullptr,
   const rcl_action_server_options_t & options = rcl_action_server_get_default_options(),
   rclcpp::CallbackGroup::SharedPtr group = nullptr)
 {
@@ -104,7 +105,8 @@ create_server(
       options,
       handle_goal,
       handle_cancel,
-      handle_accepted), deleter);
+      handle_accepted,
+      handle_rejected), deleter);
 
   node_waitables_interface->add_waitable(action_server, group);
   return action_server;
@@ -135,6 +137,7 @@ create_server(
   typename Server<ActionT>::GoalCallback handle_goal,
   typename Server<ActionT>::CancelCallback handle_cancel,
   typename Server<ActionT>::AcceptedCallback handle_accepted,
+  typename Server<ActionT>::RejectedCallback handle_rejected = nullptr,
   const rcl_action_server_options_t & options = rcl_action_server_get_default_options(),
   rclcpp::CallbackGroup::SharedPtr group = nullptr)
 {
@@ -147,6 +150,7 @@ create_server(
     handle_goal,
     handle_cancel,
     handle_accepted,
+    handle_rejected,
     options,
     group);
 }

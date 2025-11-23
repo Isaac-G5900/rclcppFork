@@ -258,6 +258,15 @@ protected:
     std::shared_ptr<rcl_action_goal_handle_t> rcl_goal_handle,
     GoalUUID uuid, std::shared_ptr<void> goal_request_message) = 0;
 
+  // Call user callback to inform them a goal has been rejected.
+  /// \internal
+  RCLCPP_ACTION_PUBLIC
+  virtual
+  void
+  call_goal_rejected_callback(
+    GoalUUID uuid,
+    std::shared_ptr<void> goal_rejected_request_message) = 0;
+
   /// Given a result request message, return the UUID contained within.
   /// \internal
   RCLCPP_ACTION_PUBLIC
@@ -390,6 +399,12 @@ public:
   /// Signature of a callback that is used to notify when the goal has been accepted.
   using AcceptedCallback = std::function<void (std::shared_ptr<ServerGoalHandle<ActionT>>)>;
 
+  /// Signature of a callback that is used to notify when the goal has been rejected.
+  using RejectedCallback = std::function<void (
+        const GoalUUID &,
+        std::shared_ptr<const typename ActionT::Goal>,
+        std::function<void (std::shared_ptr<typename ActionT::Impl::FeedbackMessage>)>)>;
+
   /// Construct an action server.
   /**
    * This constructs an action server, but it will not work until it has been added to a node.
@@ -424,7 +439,8 @@ public:
     const rcl_action_server_options_t & options,
     GoalCallback handle_goal,
     CancelCallback handle_cancel,
-    AcceptedCallback handle_accepted
+    AcceptedCallback handle_accepted,
+    RejectedCallback handle_rejected = nullptr
   )
   : ServerBase(
       node_base,
@@ -435,7 +451,8 @@ public:
       options),
     handle_goal_(handle_goal),
     handle_cancel_(handle_cancel),
-    handle_accepted_(handle_accepted)
+    handle_accepted_(handle_accepted),
+    handle_rejected_(handle_rejected)
   {
   }
 
@@ -488,6 +505,31 @@ protected:
       }
     }
     return resp;
+  }
+
+  void
+  call_goal_rejected_callback(GoalUUID uuid, std::shared_ptr<void> message) override
+  {
+    // Have to check if configured to receive rejection feedback messages providing reasons
+    if (!handle_rejected_) {
+      return;
+    }
+    std::weak_ptr<Server<ActionT>> weak_this = this->shared_from_this();
+    std::function<void(std::shared_ptr<typename ActionT::Impl::FeedbackMessage>)>
+    publish_feedback =
+      [weak_this](std::shared_ptr<typename ActionT::Impl::FeedbackMessage> feedback_msg)
+      {
+        std::shared_ptr<Server<ActionT>> shared_this = weak_this.lock();
+        if (!shared_this) {
+          return;
+        }
+        shared_this->publish_feedback(std::static_pointer_cast<void>(feedback_msg));
+      };
+
+    auto request = std::static_pointer_cast<
+      const typename ActionT::Impl::SendGoalService::Request>(message);
+    auto goal = std::shared_ptr<const typename ActionT::Goal>(request, &request->goal);
+    handle_rejected_(uuid, goal, publish_feedback);
   }
 
   /// \internal
@@ -598,6 +640,7 @@ private:
   GoalCallback handle_goal_;
   CancelCallback handle_cancel_;
   AcceptedCallback handle_accepted_;
+  RejectedCallback handle_rejected_;
 
   using GoalHandleWeakPtr = std::weak_ptr<ServerGoalHandle<ActionT>>;
   /// A map of goal id to goal handle weak pointers.

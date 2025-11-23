@@ -108,7 +108,8 @@ TEST_F(TestServer, construction_and_destruction)
       [](std::shared_ptr<GoalHandle>) {
         return rclcpp_action::CancelResponse::REJECT;
       },
-      [](std::shared_ptr<GoalHandle>) {});
+      [](std::shared_ptr<GoalHandle>) {},
+      nullptr);  // rejection callback
     (void)as;
   });
 }
@@ -157,6 +158,7 @@ TEST_F(TestServer, construction_and_destruction_callback_group)
         return rclcpp_action::CancelResponse::REJECT;
       },
       [](std::shared_ptr<GoalHandle>) {},
+      nullptr,  // rejection callback
       options,
       group));
 }
@@ -870,6 +872,7 @@ TEST_F(TestServer, get_result)
     handle_goal,
     handle_cancel,
     handle_accepted,
+    nullptr,  // rejection callback
     options);
   (void)as;
 
@@ -1377,4 +1380,185 @@ TEST_F(TestDeadlockServer, deadlock_while_succeed_and_canceled)
   // current goal handle is not cancelable, so it returns ERROR_REJECTED
   EXPECT_EQ(CancelResponse::ERROR_REJECTED, response_ptr->return_code);
   t.join();
+}
+
+TEST_F(TestServer, handle_rejected_called)
+{
+  auto node = std::make_shared<rclcpp::Node>(
+    "handle_rejected_node", "/rclcpp_action/handle_rejected");
+  GoalUUID received_uuid;
+  std::shared_ptr<const Fibonacci::Goal> received_goal;
+  bool rejection_callback_called = false;
+
+  auto handle_rejected = [&](
+    const GoalUUID & uuid,
+    std::shared_ptr<const Fibonacci::Goal> goal,
+    auto /* publish_feedback */)
+    {
+      rejection_callback_called = true;
+      received_uuid = uuid;
+      received_goal = goal;
+    };
+
+  using GoalHandle = rclcpp_action::ServerGoalHandle<Fibonacci>;
+  auto as = rclcpp_action::create_server<Fibonacci>(
+    node, "fibonacci",
+    [](const GoalUUID &, std::shared_ptr<const Fibonacci::Goal>) {
+      return rclcpp_action::GoalResponse::REJECT;  // Always reject
+    },
+    [](std::shared_ptr<GoalHandle>) {
+      return rclcpp_action::CancelResponse::REJECT;
+    },
+    [](std::shared_ptr<GoalHandle>) {},  // accepted callback
+    handle_rejected);  // rejection callback
+  (void)as;
+
+  const GoalUUID uuid{{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}};
+  auto request = send_goal_request(node, uuid);
+
+  // Verify rejection callback was called with correct parameters
+  EXPECT_TRUE(rejection_callback_called);
+  EXPECT_EQ(uuid, received_uuid);
+  ASSERT_TRUE(received_goal);
+  EXPECT_EQ(request->goal, *received_goal);
+}
+
+TEST_F(TestServer, publish_rejection_feedback)
+{
+  auto node = std::make_shared<rclcpp::Node>(
+    "pub_rejection_feedback", "/rclcpp_action/pub_rejection_feedback");
+  const GoalUUID uuid{{1, 20, 30, 4, 5, 6, 70, 8, 9, 1, 11, 120, 13, 14, 15, 160}};
+
+  auto handle_rejected = [&](
+    const GoalUUID &,
+    std::shared_ptr<const Fibonacci::Goal> goal,
+    auto publish_feedback)
+    {
+    // Create and publish rejection feedback
+      auto feedback_msg = std::make_shared<Fibonacci::Impl::FeedbackMessage>();
+      feedback_msg->feedback.sequence = {-1, static_cast<int32_t>(goal->order)};
+      publish_feedback(feedback_msg);
+    };
+
+  using GoalHandle = rclcpp_action::ServerGoalHandle<Fibonacci>;
+  auto as = rclcpp_action::create_server<Fibonacci>(
+    node, "fibonacci",
+    [](const GoalUUID &, std::shared_ptr<const Fibonacci::Goal>) {
+      return rclcpp_action::GoalResponse::REJECT;
+    },
+    [](std::shared_ptr<GoalHandle>) {
+      return rclcpp_action::CancelResponse::REJECT;
+    },
+    [](std::shared_ptr<GoalHandle>) {},
+    handle_rejected);
+  (void)as;
+
+  // Subscribe to feedback messages (same pattern as existing feedback test)
+  using FeedbackT = Fibonacci::Impl::FeedbackMessage;
+  std::vector<FeedbackT::ConstSharedPtr> received_msgs;
+  auto subscriber = node->create_subscription<FeedbackT>(
+    "fibonacci/_action/feedback", 10, [&received_msgs](FeedbackT::ConstSharedPtr msg)
+    {
+      received_msgs.push_back(msg);
+    });
+
+  // Create goal request with order=5
+  auto client =
+    node->create_client<Fibonacci::Impl::SendGoalService>("fibonacci/_action/send_goal");
+  ASSERT_TRUE(client->wait_for_service(std::chrono::seconds(20)));
+
+  auto request = std::make_shared<Fibonacci::Impl::SendGoalService::Request>();
+  request->goal_id.uuid = uuid;
+  request->goal.order = 5;
+  auto future = client->async_send_request(request);
+
+  ASSERT_EQ(rclcpp::FutureReturnCode::SUCCESS, rclcpp::spin_until_future_complete(node, future));
+
+  // Wait for feedback (same pattern as existing feedback test)
+  const size_t max_tries = 10 * 1000 / 100;
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node);
+  for (size_t retry = 0; retry < max_tries && received_msgs.size() < 1u; ++retry) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    executor.spin_some();
+  }
+
+  // Verify rejection feedback was received
+  ASSERT_EQ(1u, received_msgs.size());
+  auto & msg = received_msgs.back();
+  ASSERT_EQ(2u, msg->feedback.sequence.size());
+  EXPECT_EQ(-1, msg->feedback.sequence[0]);  // Rejection signal
+  EXPECT_EQ(5, msg->feedback.sequence[1]);   // Goal order
+}
+
+TEST_F(TestServer, optional_rejection_callback)
+{
+  auto node = std::make_shared<rclcpp::Node>(
+    "optional_rejected", "/rclcpp_action/optional_rejected");
+  bool goal_callback_called = false;
+
+  // Create server WITHOUT rejection callback (should work fine - backward compatibility)
+  using GoalHandle = rclcpp_action::ServerGoalHandle<Fibonacci>;
+  auto as = rclcpp_action::create_server<Fibonacci>(
+    node, "fibonacci",
+    [&goal_callback_called](const GoalUUID &, std::shared_ptr<const Fibonacci::Goal>) {
+      goal_callback_called = true;
+      return rclcpp_action::GoalResponse::REJECT;
+    },
+    [](std::shared_ptr<GoalHandle>) {
+      return rclcpp_action::CancelResponse::REJECT;
+    },
+    [](std::shared_ptr<GoalHandle>) {}
+    // No rejection callback provided
+  );
+  (void)as;
+
+  const GoalUUID uuid{{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}};
+
+  // Should not crash and goal should be rejected gracefully
+  EXPECT_NO_THROW(send_goal_request(node, uuid));
+  EXPECT_TRUE(goal_callback_called);
+}
+
+TEST_F(TestServer, accepted_goals_with_rejection_callback)
+{
+  auto node = std::make_shared<rclcpp::Node>(
+    "accepted_with_rejection", "/rclcpp_action/accepted_with_rejection");
+  bool accepted_callback_called = false;
+  bool rejection_callback_called = false;
+
+  auto handle_rejected = [&](const GoalUUID &, std::shared_ptr<const Fibonacci::Goal>, auto) {
+      rejection_callback_called = true;
+    };
+
+  using GoalHandle = rclcpp_action::ServerGoalHandle<Fibonacci>;
+  std::shared_ptr<GoalHandle> received_handle;
+
+  auto as = rclcpp_action::create_server<Fibonacci>(
+    node, "fibonacci",
+    [](const GoalUUID &, std::shared_ptr<const Fibonacci::Goal>) {
+      return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;  // Accept, not reject
+    },
+    [](std::shared_ptr<GoalHandle>) {
+      return rclcpp_action::CancelResponse::ACCEPT;
+    },
+    [&](std::shared_ptr<GoalHandle> handle) {
+      accepted_callback_called = true;
+      received_handle = handle;
+      // Immediately complete for testing
+      auto result = std::make_shared<Fibonacci::Result>();
+      result->sequence = {0, 1, 1};
+      handle->succeed(result);
+    },
+    handle_rejected);
+  (void)as;
+
+  const GoalUUID uuid{{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}};
+  auto request = send_goal_request(node, uuid);
+
+  // Verify accepted path worked, rejection callback was not called
+  EXPECT_TRUE(accepted_callback_called);
+  EXPECT_FALSE(rejection_callback_called);
+  ASSERT_TRUE(received_handle);
+  EXPECT_EQ(uuid, received_handle->get_goal_id());
 }

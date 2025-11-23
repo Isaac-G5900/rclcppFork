@@ -482,6 +482,9 @@ ServerBase::execute_goal_request_received(
 
     // Tell user to start executing action
     call_goal_accepted_callback(handle, uuid, message);
+  } else if (GoalResponse::REJECT == status) {
+    RCLCPP_DEBUG(pimpl_->logger_, "Rejected goal %s", to_string(uuid).c_str());
+    call_goal_rejected_callback(uuid, message);
   }
 }
 
